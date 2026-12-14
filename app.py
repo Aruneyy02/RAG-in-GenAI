@@ -1,0 +1,2212 @@
+"""
+Folio - High-speed, animated document Q&A (RAG) in a single Streamlit file.
+
+Setup
+    pip install "streamlit>=1.40" google-genai pypdf numpy python-docx
+
+API key (any one of these)
+    export GEMINI_API_KEY="your-key"
+    .streamlit/secrets.toml  ->  GEMINI_API_KEY = "your-key"
+    or paste it into the sidebar field when the app starts
+
+Run
+    streamlit run app.py
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import html
+import io
+import json
+import os
+import random
+import re
+import time
+
+import numpy as np
+import streamlit as st
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
+try:
+    import docx  # python-docx
+except ImportError:
+    docx = None
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None
+    types = None
+
+
+# --------------------------------------------------------------------------
+# Design System (High-Contrast Dark & Light Themes + GPU Animations)
+# --------------------------------------------------------------------------
+
+THEMES = {
+    "Dark": {
+        "bg": "#0B0E1A",
+        "bg-grad": "radial-gradient(circle at 10% 8%, rgba(255, 82, 1, 0.16), transparent 36%), radial-gradient(circle at 48% 6%, rgba(31, 186, 220, 0.13), transparent 38%), radial-gradient(circle at 90% 14%, rgba(163, 22, 217, 0.18), transparent 40%), radial-gradient(circle at 75% 92%, rgba(125, 254, 125, 0.08), transparent 42%)",
+        "surface": "#14192D",
+        "surface-2": "#1D2440",
+        "side": "#101425",
+        "ink": "#F8FAFC",
+        "ink-2": "#E2E8F0",
+        "muted": "#CBD5E1",
+        "subtle": "#94A3B8",
+        "line": "#2B3459",
+        "line-strong": "#435187",
+        "accent": "#1FBADC",
+        "accent-2": "#A316D9",
+        "accent-hover": "#7DFE7D",
+        "rainbow": "linear-gradient(90deg, #FF5201, #FEDE00, #7DFE7D, #1FBADC, #574EE6, #A316D9, #FF5201)",
+        "rainbow-btn": "linear-gradient(135deg, #FF5201 0%, #A316D9 45%, #574EE6 78%, #1FBADC 100%)",
+        "soft": "rgba(31, 186, 220, 0.16)",
+        "soft-border": "rgba(31, 186, 220, 0.45)",
+        "soft-warm": "rgba(163, 22, 217, 0.18)",
+        "soft-warm-border": "rgba(255, 82, 1, 0.48)",
+        "onaccent": "#FFFFFF",
+        "ok": "#7DFE7D",
+        "ok-bg": "rgba(125, 254, 125, 0.14)",
+        "warn": "#FEDE00",
+        "warn-bg": "rgba(254, 222, 0, 0.14)",
+        "err": "#FF7A59",
+        "err-bg": "rgba(255, 82, 1, 0.16)",
+        "shadow": "0 10px 32px rgba(5, 7, 18, 0.55)",
+        "shadow-lg": "0 18px 48px rgba(4, 6, 16, 0.72)",
+    },
+    "Light": {
+        "bg": "#F5F7FC",
+        "bg-grad": "radial-gradient(circle at 10% 8%, rgba(255, 82, 1, 0.12), transparent 36%), radial-gradient(circle at 50% 6%, rgba(31, 186, 220, 0.14), transparent 38%), radial-gradient(circle at 90% 14%, rgba(163, 22, 217, 0.12), transparent 40%)",
+        "surface": "#FFFFFF",
+        "surface-2": "#F8FAFF",
+        "side": "#EDF1FA",
+        "ink": "#0F172A",
+        "ink-2": "#1E293B",
+        "muted": "#334155",
+        "subtle": "#475569",
+        "line": "#CBD5E1",
+        "line-strong": "#94A3B8",
+        "accent": "#574EE6",
+        "accent-2": "#FF5201",
+        "accent-hover": "#A316D9",
+        "rainbow": "linear-gradient(90deg, #FF5201, #FEDE00, #7DFE7D, #1FBADC, #574EE6, #A316D9, #FF5201)",
+        "rainbow-btn": "linear-gradient(135deg, #FF5201 0%, #A316D9 45%, #574EE6 78%, #1FBADC 100%)",
+        "soft": "rgba(87, 78, 230, 0.12)",
+        "soft-border": "rgba(87, 78, 230, 0.36)",
+        "soft-warm": "rgba(255, 82, 1, 0.10)",
+        "soft-warm-border": "rgba(163, 22, 217, 0.38)",
+        "onaccent": "#FFFFFF",
+        "ok": "#047857",
+        "ok-bg": "rgba(4, 120, 87, 0.10)",
+        "warn": "#B45309",
+        "warn-bg": "rgba(254, 222, 0, 0.24)",
+        "err": "#C2270A",
+        "err-bg": "rgba(255, 82, 1, 0.12)",
+        "shadow": "0 8px 24px rgba(15, 23, 42, 0.08)",
+        "shadow-lg": "0 16px 38px rgba(15, 23, 42, 0.14)",
+    },
+}
+
+FONT_IMPORT = "@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');"
+
+STATIC_CSS = """
+/* Animations */
+@keyframes foFadeSlideUp {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes foFadeIn {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes foPulseDot {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50%      { transform: scale(1.35); opacity: 0.6; }
+}
+@keyframes foGrowBar {
+  from { width: 0%; }
+}
+@keyframes foShimmer {
+  0%   { background-position: 0% 50%; }
+  50%  { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+/* Base typography - never override Material Icon spans */
+html, body, .stApp, .stApp p, .stApp li, .stApp label, .stApp input,
+.stApp textarea, .stApp select, .stApp button, .stApp td, .stApp th {
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+[data-testid="stIconMaterial"], .material-symbols-rounded, .material-icons {
+  font-family: "Material Symbols Rounded", "Material Icons" !important;
+}
+.stApp code, .stApp pre {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace !important;
+}
+
+/* App & Background */
+.stApp {
+  background-color: var(--bg) !important;
+  background-image: var(--bg-grad) !important;
+  color: var(--ink) !important;
+}
+[data-testid="stAppViewContainer"],
+[data-testid="stMain"],
+section.main {
+  background: transparent !important;
+  color: var(--ink) !important;
+}
+header[data-testid="stHeader"] {
+  background: transparent !important;
+}
+header[data-testid="stHeader"] button,
+header[data-testid="stHeader"] [data-testid="stIconMaterial"],
+[data-testid="stSidebarHeader"] button,
+[data-testid="stSidebarHeader"] [data-testid="stIconMaterial"],
+[data-testid="stSidebarCollapseButton"] button,
+[data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
+[data-testid="collapsedControl"] button,
+[data-testid="collapsedControl"] [data-testid="stIconMaterial"],
+[data-testid="stTooltipIcon"],
+[data-testid="stTooltipHoverTarget"] {
+  color: var(--muted) !important;
+  opacity: 1 !important;
+}
+[data-testid="stTooltipIcon"] svg,
+[data-testid="stTooltipHoverTarget"] svg,
+header[data-testid="stHeader"] svg,
+[data-testid="stSidebarCollapseButton"] svg,
+[data-testid="collapsedControl"] svg {
+  color: var(--muted) !important;
+  stroke: currentColor !important;
+}
+header[data-testid="stHeader"] button:hover,
+header[data-testid="stHeader"] button:hover [data-testid="stIconMaterial"],
+[data-testid="stSidebarCollapseButton"] button:hover,
+[data-testid="stSidebarCollapseButton"] button:hover [data-testid="stIconMaterial"],
+[data-testid="stTooltipIcon"]:hover svg {
+  color: var(--accent) !important;
+}
+footer, [data-testid="stDecoration"] { display: none !important; }
+.block-container,
+[data-testid="stMainBlockContainer"] {
+  max-width: 940px !important;
+  padding-top: 4rem !important;
+  padding-bottom: 7.5rem !important;
+}
+
+/* Universal high-contrast text visibility across Streamlit widgets */
+.stApp p, .stApp li, .stApp label, .stApp summary,
+.stApp [data-testid="stMarkdownContainer"],
+.stApp [data-testid="stMarkdownContainer"] p,
+.stApp [data-testid="stMarkdownContainer"] li,
+.stApp [data-testid="stMarkdownContainer"] span,
+.stApp [data-testid="stMarkdownContainer"] strong,
+.stApp [data-testid="stWidgetLabel"] p,
+.stApp [data-testid="stWidgetLabel"] label,
+.stApp [data-testid="stText"] {
+  color: var(--ink) !important;
+}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4 {
+  color: var(--ink) !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.02em;
+}
+.stApp a { color: var(--accent) !important; text-decoration: underline; text-underline-offset: 3px; }
+.stApp a:hover { color: var(--accent-hover) !important; }
+.stApp [data-testid="stCaptionContainer"],
+.stApp [data-testid="stCaptionContainer"] p,
+.stApp [data-testid="stCaptionContainer"] span {
+  color: var(--muted) !important;
+  font-size: 0.84rem !important;
+}
+.stApp pre, .stApp code {
+  background: var(--surface-2) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+}
+.stApp blockquote {
+  border-left: 3px solid var(--accent) !important;
+  background: var(--surface-2) !important;
+  padding: 0.5rem 0.9rem !important;
+  border-radius: 0 8px 8px 0 !important;
+  color: var(--ink-2) !important;
+}
+.stApp table {
+  border-collapse: collapse;
+  width: 100%;
+  background: var(--surface) !important;
+}
+.stApp th, .stApp td {
+  border: 1px solid var(--line) !important;
+  padding: 0.5rem 0.75rem !important;
+  color: var(--ink) !important;
+}
+.stApp th {
+  background: var(--surface-2) !important;
+  font-weight: 600 !important;
+}
+
+/* Sidebar */
+[data-testid="stSidebar"] {
+  background: var(--side) !important;
+  border-right: 1px solid var(--line) !important;
+}
+[data-testid="stSidebar"] > div:first-child {
+  background: var(--side) !important;
+}
+[data-testid="stSidebar"] .block-container {
+  padding-top: 1.25rem !important;
+  padding-bottom: 2rem !important;
+}
+[data-testid="stSidebar"] p,
+[data-testid="stSidebar"] label,
+[data-testid="stSidebar"] span:not([data-testid="stIconMaterial"]) {
+  color: var(--ink) !important;
+}
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+  color: var(--muted) !important;
+}
+
+/* Brand & Header */
+.fo-brand-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  margin-bottom: 0.25rem;
+}
+.fo-logo {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--rainbow-btn);
+  background-size: 200% 200%;
+  animation: foShimmer 5s ease infinite;
+  color: var(--onaccent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 1.15rem;
+  box-shadow: 0 4px 16px var(--soft);
+  flex-shrink: 0;
+}
+.fo-brand {
+  font-size: 1.45rem;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+.fo-brand-sub {
+  color: var(--muted);
+  font-size: 0.82rem;
+  margin: 0.1rem 0 0.9rem 0;
+}
+.fo-side-title {
+  font-weight: 700;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin: 1.15rem 0 0.5rem 0;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Status Pill */
+.fo-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.28rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  margin-bottom: 0.45rem;
+  border: 1px solid transparent;
+}
+.fo-pill-ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-color: rgba(52, 211, 153, 0.32);
+}
+.fo-pill-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: rgba(251, 191, 36, 0.32);
+}
+.fo-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: foPulseDot 2s infinite ease-in-out;
+}
+
+/* Hero & Stats */
+.fo-hero {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 1.35rem 1.5rem 1.2rem 1.5rem;
+  margin-bottom: 1.25rem;
+  box-shadow: var(--shadow);
+  position: relative;
+  overflow: hidden;
+  animation: foFadeSlideUp 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.fo-hero::before {
+  content: "";
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 4px;
+  background: var(--rainbow);
+  background-size: 250% 250%;
+  animation: foShimmer 5s ease infinite;
+}
+.fo-hero-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.fo-title {
+  font-family: 'Instrument Serif', Georgia, serif !important;
+  font-size: 2.35rem;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  line-height: 1.05;
+  margin: 0;
+  color: var(--ink);
+}
+.fo-sub {
+  color: var(--muted);
+  margin: 0.35rem 0 1rem 0;
+  font-size: 0.96rem;
+  line-height: 1.5;
+  max-width: 64ch;
+}
+.fo-badge-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.3rem 0.78rem;
+  border-radius: 999px;
+  background: var(--soft-warm);
+  border: 1px solid var(--soft-warm-border);
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.fo-badge-live .fo-dot {
+  color: var(--accent-2);
+}
+.fo-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+.fo-stat {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.65rem 0.85rem;
+  transition: transform 0.18s ease, border-color 0.18s ease;
+}
+.fo-stat:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent);
+}
+.fo-stat b {
+  display: block;
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fo-stat span {
+  display: block;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--muted);
+  margin-top: 0.1rem;
+}
+
+/* Sidebar Document Cards */
+.fo-doc {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0.55rem 0.7rem;
+  transition: border-color 0.18s ease, transform 0.15s ease;
+  animation: foFadeSlideUp 0.25s ease;
+}
+.fo-doc:hover {
+  border-color: var(--accent);
+}
+.fo-doc-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.fo-ext {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 0.14rem 0.42rem;
+  border-radius: 5px;
+  background: var(--soft-warm);
+  color: var(--ink);
+  border: 1px solid var(--soft-warm-border);
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+.fo-doc b {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-word;
+  line-height: 1.25;
+}
+.fo-doc-meta {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-top: 0.25rem;
+}
+
+/* Empty State */
+.fo-empty {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  padding: 1.6rem 1.7rem;
+  margin-bottom: 1rem;
+  box-shadow: var(--shadow);
+  animation: foFadeSlideUp 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.fo-empty h3 {
+  margin: 0 0 0.4rem 0;
+  font-size: 1.32rem;
+  color: var(--ink);
+}
+.fo-empty p {
+  color: var(--muted) !important;
+  margin: 0 0 0.9rem 0;
+  line-height: 1.55;
+  max-width: 65ch;
+}
+.fo-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.9rem;
+}
+.fo-feature {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.75rem 0.9rem;
+}
+.fo-feature b {
+  display: block;
+  font-size: 0.86rem;
+  color: var(--ink);
+  margin-bottom: 0.2rem;
+}
+.fo-feature span {
+  display: block;
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+/* Chat Messages */
+[data-testid="stChatMessage"] {
+  background: var(--surface) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 16px !important;
+  padding: 1.05rem 1.25rem !important;
+  margin-bottom: 0.9rem !important;
+  box-shadow: var(--shadow) !important;
+  animation: foFadeSlideUp 0.28s cubic-bezier(0.16, 1, 0.3, 1) !important;
+}
+[data-testid="stChatMessage"][aria-label*="user"] {
+  background: var(--surface-2) !important;
+  border-color: var(--line-strong) !important;
+}
+[data-testid="stChatMessage"] p,
+[data-testid="stChatMessage"] li,
+[data-testid="stChatMessage"] span:not([data-testid="stIconMaterial"]) {
+  color: var(--ink) !important;
+  line-height: 1.65 !important;
+}
+[data-testid="stChatMessageAvatarUser"],
+[data-testid="stChatMessageAvatarAssistant"] {
+  background: var(--soft) !important;
+  color: var(--accent) !important;
+  border: 1px solid var(--soft-border) !important;
+}
+.fo-msg-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.45rem;
+  margin-bottom: 0.35rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 500;
+}
+
+/* Chat Input Bar */
+[data-testid="stBottom"],
+[data-testid="stBottom"] > div,
+[data-testid="stBottomBlockContainer"] {
+  background: var(--bg) !important;
+  border-top: 1px solid var(--line) !important;
+}
+[data-testid="stChatInput"],
+[data-testid="stChatInput"] > div {
+  background: var(--surface) !important;
+  border: 1.5px solid var(--line-strong) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--shadow) !important;
+}
+[data-testid="stChatInput"]:focus-within,
+[data-testid="stChatInput"] > div:focus-within {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px var(--soft) !important;
+}
+[data-testid="stChatInput"] [data-baseweb="textarea"],
+[data-testid="stChatInput"] [data-baseweb="base-input"] {
+  background: transparent !important;
+  border: none !important;
+}
+[data-testid="stChatInput"] textarea {
+  color: var(--ink) !important;
+  -webkit-text-fill-color: var(--ink) !important;
+  background: transparent !important;
+  caret-color: var(--accent) !important;
+}
+[data-testid="stChatInput"] textarea:disabled {
+  color: var(--muted) !important;
+  -webkit-text-fill-color: var(--muted) !important;
+  opacity: 0.9 !important;
+}
+[data-testid="stChatInput"] textarea::placeholder,
+[data-testid="stChatInput"] textarea:disabled::placeholder {
+  color: var(--muted) !important;
+  -webkit-text-fill-color: var(--muted) !important;
+  opacity: 0.85 !important;
+}
+[data-testid="stChatInput"] button {
+  color: var(--accent) !important;
+}
+[data-testid="stChatInput"] button:disabled {
+  color: var(--muted) !important;
+  opacity: 0.6 !important;
+}
+
+/* Source Cards */
+.src-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.8rem 0.95rem;
+  background: var(--surface-2);
+  margin-bottom: 0.6rem;
+  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+  animation: foFadeSlideUp 0.25s ease;
+}
+.src-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent);
+  box-shadow: var(--shadow);
+}
+.src-top {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.45rem;
+}
+.src-id {
+  background: var(--soft-warm);
+  color: var(--ink);
+  border: 1px solid var(--soft-warm-border);
+  font-weight: 700;
+  font-size: 0.78rem;
+  min-width: 1.6rem;
+  height: 1.6rem;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.src-name {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+.src-score {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--soft);
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.src-bar {
+  height: 5px;
+  background: var(--line);
+  border-radius: 999px;
+  margin-bottom: 0.55rem;
+  overflow: hidden;
+}
+.src-bar div {
+  height: 100%;
+  background: var(--rainbow);
+  background-size: 200% 200%;
+  border-radius: 999px;
+  animation: foGrowBar 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.src-text {
+  font-size: 0.86rem;
+  line-height: 1.6;
+  color: var(--ink-2);
+}
+
+/* Buttons (descendant selector handles buttons wrapped in stTooltipHoverTarget when help= is set) */
+.stButton button,
+.stButton button[data-testid="stBaseButton-secondary"],
+.stButton button[kind="secondary"],
+.stDownloadButton button,
+.stDownloadButton button[data-testid="stBaseButton-secondary"],
+[data-testid="stSidebar"] .stButton button,
+[data-testid="stSidebar"] .stDownloadButton button,
+[data-testid="stFileUploaderDropzone"] button {
+  background: var(--surface) !important;
+  background-color: var(--surface) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--line-strong) !important;
+  border-radius: 10px !important;
+  font-weight: 600 !important;
+  transition: transform 0.14s ease, border-color 0.15s ease, background 0.15s ease, color 0.15s ease !important;
+}
+.stButton button span,
+.stButton button p,
+.stButton button [data-testid="stIconMaterial"],
+.stButton button svg,
+.stDownloadButton button span,
+.stDownloadButton button p,
+.stDownloadButton button [data-testid="stIconMaterial"],
+.stDownloadButton button svg,
+[data-testid="stFileUploaderDropzone"] button span {
+  color: inherit !important;
+  fill: currentColor !important;
+}
+.stButton button:hover,
+.stButton button[data-testid="stBaseButton-secondary"]:hover,
+.stButton button[kind="secondary"]:hover,
+.stDownloadButton button:hover,
+[data-testid="stFileUploaderDropzone"] button:hover {
+  border-color: var(--accent) !important;
+  color: var(--accent) !important;
+  background: var(--surface-2) !important;
+  background-color: var(--surface-2) !important;
+  transform: translateY(-1px);
+}
+.stButton button:active,
+.stDownloadButton button:active {
+  transform: scale(0.98);
+}
+.stButton button[data-testid="stBaseButton-primary"],
+.stButton button[kind="primary"] {
+  background: var(--rainbow-btn) !important;
+  background-size: 200% 200% !important;
+  color: var(--onaccent) !important;
+  border: none !important;
+  box-shadow: 0 4px 18px var(--soft) !important;
+}
+.stButton button[data-testid="stBaseButton-primary"] p,
+.stButton button[data-testid="stBaseButton-primary"] span,
+.stButton button[data-testid="stBaseButton-primary"] svg,
+.stButton button[kind="primary"] p,
+.stButton button[kind="primary"] span,
+.stButton button[kind="primary"] svg {
+  color: var(--onaccent) !important;
+  fill: var(--onaccent) !important;
+}
+.stButton button[data-testid="stBaseButton-primary"]:hover,
+.stButton button[kind="primary"]:hover {
+  filter: brightness(1.08);
+  color: var(--onaccent) !important;
+}
+.stButton button:disabled,
+[data-testid="stSidebar"] .stButton button:disabled,
+.stButton button[data-testid="stBaseButton-primary"]:disabled,
+.stButton button[kind="primary"]:disabled {
+  background: var(--surface-2) !important;
+  background-color: var(--surface-2) !important;
+  color: var(--muted) !important;
+  border: 1px solid var(--line-strong) !important;
+  box-shadow: none !important;
+  opacity: 0.85 !important;
+  transform: none !important;
+  cursor: not-allowed !important;
+}
+.stButton button:disabled p,
+.stButton button:disabled span,
+.stButton button:disabled svg,
+.stButton button[data-testid="stBaseButton-primary"]:disabled p,
+.stButton button[data-testid="stBaseButton-primary"]:disabled span,
+.stButton button[data-testid="stBaseButton-primary"]:disabled svg,
+.stButton button[kind="primary"]:disabled p,
+.stButton button[kind="primary"]:disabled span,
+.stButton button[kind="primary"]:disabled svg {
+  color: var(--muted) !important;
+  fill: var(--muted) !important;
+}
+[data-testid="stSidebar"] .stButton button,
+[data-testid="stSidebar"] .stDownloadButton button {
+  width: 100%;
+}
+
+/* Inputs, Selects, Sliders, Toggles, Radios, File Uploader */
+.stApp [data-testid="stTextInputRootElement"],
+.stApp [data-testid="stTextInputRootElement"] > div,
+.stApp [data-baseweb="input"],
+.stApp [data-baseweb="input"] > div,
+.stApp [data-baseweb="base-input"],
+.stApp [data-baseweb="base-input"] > div,
+.stApp [data-testid="stSelectbox"] [data-baseweb="select"],
+.stApp [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+.stApp [data-testid="stSidebar"] [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+.stApp [data-baseweb="select"],
+.stApp [data-baseweb="select"] > div,
+.stApp [data-baseweb="textarea"] {
+  background: var(--surface) !important;
+  background-color: var(--surface) !important;
+  border-color: var(--line-strong) !important;
+  color: var(--ink) !important;
+}
+.stApp [data-baseweb="input"],
+.stApp [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+.stApp [data-baseweb="select"] > div,
+.stApp [data-baseweb="textarea"] {
+  border: 1px solid var(--line-strong) !important;
+  border-radius: 10px !important;
+}
+.stApp [data-baseweb="input"] > div,
+.stApp [data-baseweb="base-input"] > div,
+.stApp [data-testid="stSelectbox"] [data-baseweb="select"] > div > div,
+.stApp [data-baseweb="select"] > div > div {
+  border: none !important;
+}
+.stApp [data-testid="stSelectbox"] [role="group"],
+.stApp [data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+.stApp [data-testid="stSidebar"] [data-testid="stSelectbox"] [role="group"],
+.stApp [data-testid="stSidebar"] [data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+.stApp [data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stSelectbox"] [data-baseweb="select"] > div {
+  background: var(--surface) !important;
+  background-color: var(--surface) !important;
+  border: 1px solid var(--line-strong) !important;
+  border-radius: 10px !important;
+  color: var(--ink) !important;
+}
+.stApp [data-testid="stSelectbox"] [role="group"] > div,
+.stApp [data-testid="stSelectbox"] [role="group"] input,
+.stApp [data-testid="stSelectbox"] [role="group"] button,
+.stApp [data-testid="stTextInputRootElement"] input,
+.stApp input[type="password"],
+.stApp input[type="text"],
+.stApp [data-baseweb="input"] input,
+.stApp [data-baseweb="base-input"] input,
+.stApp [data-testid="stSelectbox"] [data-baseweb="select"] > div div,
+.stApp [data-testid="stSelectbox"] [data-baseweb="select"] > div span,
+.stApp [data-baseweb="select"] > div div,
+.stApp [data-baseweb="select"] > div span,
+.stApp [data-baseweb="textarea"] textarea {
+  color: var(--ink) !important;
+  -webkit-text-fill-color: var(--ink) !important;
+  background: transparent !important;
+  background-color: transparent !important;
+}
+.stApp [data-testid="stSelectbox"] [role="group"] button,
+.stApp [data-testid="stSelectbox"] [role="group"] svg {
+  color: var(--ink) !important;
+  fill: var(--ink) !important;
+  border: none !important;
+}
+.stApp [data-testid="stTextInputRootElement"] input::placeholder,
+.stApp input::placeholder,
+.stApp [data-baseweb="input"] input::placeholder,
+.stApp [data-baseweb="textarea"] textarea::placeholder {
+  color: var(--muted) !important;
+  -webkit-text-fill-color: var(--muted) !important;
+  opacity: 0.9 !important;
+}
+[data-baseweb="input"] button,
+[data-testid="stTextInputRootElement"] button {
+  background: transparent !important;
+  border: none !important;
+  color: var(--muted) !important;
+}
+[data-baseweb="input"] button svg,
+[data-testid="stTextInputRootElement"] button svg {
+  fill: var(--muted) !important;
+  color: var(--muted) !important;
+}
+[data-baseweb="input"] button:hover svg,
+[data-testid="stTextInputRootElement"] button:hover svg {
+  fill: var(--accent) !important;
+  color: var(--accent) !important;
+}
+[data-baseweb="select"] svg {
+  fill: var(--ink) !important;
+  color: var(--ink) !important;
+}
+[data-baseweb="popover"],
+[data-baseweb="popover"] > div,
+[data-baseweb="menu"],
+[role="listbox"] {
+  background: var(--surface) !important;
+  border: 1px solid var(--line-strong) !important;
+  border-radius: 10px !important;
+  color: var(--ink) !important;
+  box-shadow: var(--shadow-lg) !important;
+}
+[role="option"],
+[data-baseweb="menu"] li {
+  background: var(--surface) !important;
+  color: var(--ink) !important;
+}
+[role="option"]:hover,
+[role="option"][aria-selected="true"],
+[data-baseweb="menu"] li:hover {
+  background: var(--soft) !important;
+  color: var(--accent) !important;
+}
+[data-baseweb="tooltip"],
+[role="tooltip"] {
+  background: var(--surface-2) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--line-strong) !important;
+}
+
+/* File Uploader High-Contrast Fix (Dropzone + Uploaded File Chips) */
+[data-testid="stFileUploaderDropzone"] {
+  background: var(--surface) !important;
+  background-color: var(--surface) !important;
+  border: 1.5px dashed var(--line-strong) !important;
+  border-radius: 12px !important;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+[data-testid="stFileUploaderDropzone"]:hover {
+  border-color: var(--accent) !important;
+  background: var(--surface-2) !important;
+  background-color: var(--surface-2) !important;
+}
+[data-testid="stFileUploader"] ul,
+[data-testid="stFileUploader"] li,
+[data-testid="stFileUploaderFile"],
+[data-testid="stFileUploaderFile"] > div {
+  background: var(--surface-2) !important;
+  background-color: var(--surface-2) !important;
+  color: var(--ink) !important;
+  border-radius: 10px !important;
+}
+[data-testid="stFileUploaderFile"] {
+  border: 1px solid var(--line-strong) !important;
+  padding: 0.35rem 0.55rem !important;
+  margin-top: 0.35rem !important;
+}
+[data-testid="stFileUploaderDeleteBtn"] button,
+[data-testid="stFileUploaderFile"] button {
+  background: transparent !important;
+  background-color: transparent !important;
+  border: none !important;
+  color: var(--muted) !important;
+}
+[data-testid="stFileUploaderDropzone"] *,
+[data-testid="stFileUploaderDropzoneInstructions"] *,
+[data-testid="stFileUploaderFile"] *,
+[data-testid="stFileUploaderFileName"],
+[data-testid="stFileUploaderFileData"] {
+  color: var(--ink) !important;
+}
+[data-testid="stFileUploaderDropzone"] small,
+[data-testid="stFileUploaderFileData"] small {
+  color: var(--muted) !important;
+}
+[data-testid="stFileUploaderDropzone"] svg,
+[data-testid="stFileUploaderFile"] svg {
+  fill: var(--accent) !important;
+  color: var(--accent) !important;
+}
+
+/* Expanders, Status, Progress, Alerts, Radio, Slider */
+[data-testid="stExpander"] {
+  border: 1px solid var(--line) !important;
+  border-radius: 12px !important;
+  background: var(--surface) !important;
+  background-color: var(--surface) !important;
+  overflow: hidden;
+}
+[data-testid="stExpander"] details,
+[data-testid="stExpander"] details > div {
+  background: var(--surface) !important;
+  background-color: var(--surface) !important;
+}
+[data-testid="stExpander"] summary,
+[data-testid="stExpander"] details > summary,
+[data-testid="stExpander"] details[open] > summary,
+[data-testid="stExpander"] summary:focus {
+  background: var(--surface) !important;
+  background-color: var(--surface) !important;
+  color: var(--ink) !important;
+}
+[data-testid="stExpander"] summary:hover,
+[data-testid="stExpander"] details[open] > summary:hover {
+  background: var(--surface-2) !important;
+  background-color: var(--surface-2) !important;
+  color: var(--ink) !important;
+}
+[data-testid="stExpander"] summary p,
+[data-testid="stExpander"] summary span {
+  color: var(--ink) !important;
+  font-weight: 600 !important;
+}
+[data-testid="stExpander"] summary svg {
+  fill: var(--ink) !important;
+  color: var(--ink) !important;
+}
+[data-testid="stStatusWidget"],
+[data-testid="stStatus"] {
+  background: var(--surface) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 12px !important;
+  color: var(--ink) !important;
+}
+[data-testid="stStatus"] * {
+  color: var(--ink) !important;
+}
+[data-testid="stAlert"],
+[data-testid="stAlert"] > div,
+[data-testid="stAlertContainer"],
+[role="alert"] {
+  background: var(--surface-2) !important;
+  background-color: var(--surface-2) !important;
+  color: var(--ink) !important;
+  border-radius: 12px !important;
+}
+[data-testid="stAlertContainer"],
+[data-testid="stAlert"] > div[role="alert"] {
+  border: 1px solid var(--line-strong) !important;
+}
+[data-testid="stAlert"] p,
+[data-testid="stAlert"] span,
+[data-testid="stAlert"] div,
+[data-testid="stAlertContainer"] * {
+  color: var(--ink) !important;
+}
+[data-testid="stAlert"] svg {
+  fill: currentColor !important;
+  color: var(--accent) !important;
+}
+[data-testid="stRadio"] label p,
+[data-testid="stCheckbox"] label p,
+[data-testid="stToggle"] label p {
+  color: var(--ink) !important;
+  font-weight: 500 !important;
+}
+[data-testid="stSlider"] [data-testid="stTickBarMin"],
+[data-testid="stSlider"] [data-testid="stTickBarMax"],
+[data-testid="stSlider"] [data-testid="stThumbValue"] {
+  color: var(--ink) !important;
+}
+div[data-testid="stSlider"] [role="slider"] {
+  background: var(--accent) !important;
+  box-shadow: 0 0 0 3px var(--soft);
+}
+[data-testid="stProgress"] > div > div > div > div {
+  background: var(--rainbow) !important;
+  background-size: 200% 200% !important;
+}
+[data-testid="stSpinner"] p {
+  color: var(--ink) !important;
+}
+
+:focus-visible { outline: 2px solid var(--accent) !important; outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+@media (max-width: 720px) {
+  .fo-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fo-feature-grid { grid-template-columns: 1fr; }
+  .fo-title { font-size: 1.9rem; }
+}
+"""
+
+
+def inject_css(theme_name: str) -> None:
+    t = THEMES[theme_name]
+    variables = ":root{" + "".join(f"--{k}:{v};" for k, v in t.items()) + "}"
+    st.markdown(f"<style>{FONT_IMPORT}{variables}{STATIC_CSS}</style>", unsafe_allow_html=True)
+
+
+# --------------------------------------------------------------------------
+# State & Client Management
+# --------------------------------------------------------------------------
+
+ANSWER_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+]
+
+EMBED_MODELS = [
+    "gemini-embedding-001",
+    "text-embedding-004",
+]
+
+SAMPLE_DOC_NAME = "Folio_Architecture_Guide.md"
+SAMPLE_DOC_CONTENT = """# Folio High-Speed RAG Architecture Guide
+
+## Overview
+Folio is a single-file Retrieval-Augmented Generation (RAG) workspace built with Streamlit and the Google GenAI SDK. It transforms uploaded documents (PDF, DOCX, TXT, and Markdown) into searchable semantic passages and delivers grounded answers with verifiable citations.
+
+## Multi-Threaded Ingestion Pipeline
+1. **Parallel Parsing**: Uploaded files are extracted concurrently across worker threads. PDF files are parsed page-by-page with `pypdf`, DOCX files extract both body paragraphs and tables using `python-docx`, and plain text or Markdown files are decoded cleanly as UTF-8.
+2. **Paragraph-Aware Chunking**: Documents are normalized and split along paragraph and sentence boundaries with configurable character length and overlap so context is never lost across chunk edges.
+3. **Concurrent Batch Embeddings**: Passages are grouped into batches of up to 100 and embedded concurrently using a multi-threaded `ThreadPoolExecutor` with automatic exponential-backoff retries for transient rate limits (HTTP 429, 503, or timeouts).
+
+## Hybrid Retrieval & Fast Streaming
+- **Parallel Query Preparation**: When follow-up understanding is enabled, Folio rewrites conversational follow-ups into standalone search queries simultaneously alongside raw query embedding so follow-up turns do not double retrieval latency.
+- **Hybrid Scoring**: Retrieval blends dense L2-normalized cosine similarity (85% weight) with exact keyword overlap scoring (15% weight), ensuring both conceptual queries and exact acronyms or product IDs rank accurately.
+- **Instant Streaming**: Using Gemini Flash with low-latency thinking configuration enables tokens to stream to the UI in under a second while preserving strict citation grounding (`[1]`, `[2]`).
+"""
+
+
+def init_state() -> None:
+    defaults = {
+        "theme": "Dark",
+        "docs": {},             # doc_id -> {"name", "pages", "passages", "ext", "seconds"}
+        "chunks": [],           # list of {"doc_id", "doc", "page", "text", "tokens"}
+        "emb": None,            # np.ndarray (n, d), float32 L2-normalised
+        "messages": [],         # {"role", "content", "sources", "meta"}
+        "uploader_key": 0,
+        "pending_prompt": None,
+        "custom_api_key": "",
+        "use_custom_key": False,
+        "key_status": None,     # None | ("ok", msg) | ("err", msg)
+        "query_emb_cache": {},  # (embed_model, query) -> np.ndarray
+        "scope_doc": "All documents",
+        "discovered_models": {},  # key_hash -> (gen_models, emb_models)
+        "last_used_model": None,
+    }
+    for k, v in defaults.items():
+        st.session_state.setdefault(k, v)
+
+
+def get_env_api_key() -> str:
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+
+
+@st.cache_resource(show_spinner=False)
+def get_client(api_key: str):
+    return genai.Client(api_key=api_key)
+
+
+def test_api_connection(api_key: str) -> tuple[bool, str]:
+    try:
+        client = get_client(api_key)
+        models = list(client.models.list(config={"page_size": 10}))
+        return True, f"Verified ({len(models)} models accessible)"
+    except Exception as e:
+        return False, explain(e)
+
+
+def _model_rank(name: str) -> tuple:
+    low = name.lower()
+    is_flash = 0 if "flash" in low else 1
+    is_lite = 1 if "lite" in low else 0
+    is_preview = 1 if any(k in low for k in ("preview", "exp", "latest")) else 0
+    m = re.search(r"(\d+(?:\.\d+)?)", low)
+    ver = -float(m.group(1)) if m else 0.0
+    return (is_flash, is_preview, is_lite, ver, low)
+
+
+def get_discovered_models(api_key: str, force_refresh: bool = False) -> tuple[list[str], list[str]]:
+    """Discover available generation & embedding models for the user's API key."""
+    if not api_key:
+        return list(ANSWER_MODELS), list(EMBED_MODELS)
+
+    key_hash = hashlib.sha1(api_key.encode("utf-8")).hexdigest()[:12]
+    cache = st.session_state.discovered_models
+    if not force_refresh and key_hash in cache:
+        return cache[key_hash]
+
+    try:
+        client = get_client(api_key)
+        gen_models: list[str] = []
+        emb_models: list[str] = []
+        for m in client.models.list(config={"page_size": 100}):
+            raw_name = getattr(m, "name", "") or ""
+            short = raw_name.removeprefix("models/")
+            low = short.lower()
+            actions = {a.lower() for a in (getattr(m, "supported_actions", None) or [])}
+            if ("generatecontent" in actions or not actions) and "gemini" in low:
+                if not any(
+                    skip in low
+                    for skip in ("embedding", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "aqa")
+                ):
+                    gen_models.append(short)
+            if "embedcontent" in actions or "embedding" in low:
+                emb_models.append(short)
+
+        gen_models = sorted(dict.fromkeys(gen_models), key=_model_rank)
+        emb_models = sorted(
+            dict.fromkeys(emb_models),
+            key=lambda s: (0 if "gemini-embedding-001" in s else 1, s),
+        )
+        if gen_models or emb_models:
+            result = (gen_models or list(ANSWER_MODELS), emb_models or list(EMBED_MODELS))
+            cache[key_hash] = result
+            return result
+    except Exception:
+        pass
+    return list(ANSWER_MODELS), list(EMBED_MODELS)
+
+
+# --------------------------------------------------------------------------
+# Parallel Ingestion & Text Processing
+# --------------------------------------------------------------------------
+
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+
+
+def tokenize(text: str) -> frozenset[str]:
+    return frozenset(_TOKEN_RE.findall(text.lower()))
+
+
+def extract_pages(name: str, data: bytes) -> list[tuple[int | None, str]]:
+    """Extract (page_number | None, text) from PDF, DOCX, TXT, or MD."""
+    ext = name.lower().rsplit(".", 1)[-1] if "." in name else "txt"
+    if ext == "pdf":
+        if PdfReader is None:
+            raise RuntimeError("PDF support requires the `pypdf` package.")
+        reader = PdfReader(io.BytesIO(data))
+        pages = []
+        for i, page in enumerate(reader.pages):
+            try:
+                txt = page.extract_text() or ""
+            except Exception:
+                txt = ""
+            if txt.strip():
+                pages.append((i + 1, txt))
+        return pages
+    if ext == "docx":
+        if docx is None:
+            raise RuntimeError("DOCX support requires the `python-docx` package.")
+        d = docx.Document(io.BytesIO(data))
+        parts = [p.text.strip() for p in d.paragraphs if p.text.strip()]
+        for table in d.tables:
+            for row in table.rows:
+                cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                if cells:
+                    parts.append(" | ".join(cells))
+        text = "\n\n".join(parts)
+        return [(None, text)] if text else []
+    text = data.decode("utf-8", errors="ignore").strip()
+    return [(None, text)] if text else []
+
+
+def _units(text: str, size: int):
+    for para in re.split(r"\n\s*\n", text):
+        para = para.strip()
+        if not para:
+            continue
+        if len(para) <= size:
+            yield para
+            continue
+        for sent in re.split(r"(?<=[.!?])\s+", para):
+            while len(sent) > size:
+                yield sent[:size]
+                sent = sent[size:]
+            if sent.strip():
+                yield sent.strip()
+
+
+def split_text(text: str, size: int, overlap: int) -> list[str]:
+    """Paragraph-aware chunking with character overlap."""
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    chunks, cur = [], ""
+    for unit in _units(text, size):
+        if cur and len(cur) + len(unit) + 2 > size:
+            chunks.append(cur)
+            tail = cur[-overlap:] if overlap else ""
+            if " " in tail:
+                tail = tail[tail.find(" ") + 1:]
+            cur = (tail + " " + unit).strip()
+        else:
+            cur = f"{cur}\n\n{unit}" if cur else unit
+    if cur.strip():
+        chunks.append(cur)
+    return chunks
+
+
+def with_retry(fn, tries: int = 4):
+    for attempt in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            msg = str(e)
+            transient = any(
+                k in msg
+                for k in (
+                    "429",
+                    "500",
+                    "502",
+                    "503",
+                    "504",
+                    "RESOURCE_EXHAUSTED",
+                    "UNAVAILABLE",
+                    "DEADLINE_EXCEEDED",
+                    "INTERNAL",
+                    "timed out",
+                    "Connection",
+                    "ConnectError",
+                    "APIConnectionError",
+                    "getaddrinfo",
+                    "gaierror",
+                    "11001",
+                    "RemoteProtocolError",
+                    "ReadTimeout",
+                    "PoolTimeout",
+                )
+            )
+            if attempt == tries - 1 or not transient:
+                raise
+            delay = min(10.0, (1.2 * (2 ** attempt)) + random.uniform(0.05, 0.45))
+            time.sleep(delay)
+
+
+def _embed_batch(client, model: str, batch: list[str], task: str) -> list[list[float]]:
+    res = with_retry(
+        lambda: client.models.embed_content(
+            model=model,
+            contents=batch,
+            config=types.EmbedContentConfig(task_type=task),
+        )
+    )
+    return [e.values for e in res.embeddings]
+
+
+def embed_parallel(
+    client,
+    model: str,
+    texts: list[str],
+    task: str,
+    max_workers: int = 6,
+    on_batch_done=None,
+) -> np.ndarray:
+    """Embed texts concurrently in batches of 100 while preserving order."""
+    if not texts:
+        return np.empty((0, 0), dtype=np.float32)
+
+    batches = [texts[i : i + 100] for i in range(0, len(texts), 100)]
+    if len(batches) == 1:
+        vectors = _embed_batch(client, model, batches[0], task)
+        if on_batch_done:
+            on_batch_done(1, 1)
+    else:
+        ordered: list[list[list[float]] | None] = [None] * len(batches)
+        workers = min(max_workers, len(batches))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(_embed_batch, client, model, batch, task): idx
+                for idx, batch in enumerate(batches)
+            }
+            done = 0
+            for fut in as_completed(future_map):
+                idx = future_map[fut]
+                ordered[idx] = fut.result()
+                done += 1
+                if on_batch_done:
+                    on_batch_done(done, len(batches))
+        vectors = [vec for group in ordered for vec in (group or [])]
+
+    arr = np.asarray(vectors, dtype=np.float32)
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    arr /= np.maximum(norms, 1e-9)
+    return arr
+
+
+def _parse_and_chunk_file(name: str, data: bytes, chunk_size: int, overlap: int) -> dict:
+    """Pure worker function (thread-safe, no Streamlit calls)."""
+    t0 = time.perf_counter()
+    doc_id = hashlib.sha1(data).hexdigest()[:12]
+    ext = (name.rsplit(".", 1)[-1] if "." in name else "txt").upper()
+    pages = extract_pages(name, data)
+    passages = [
+        {
+            "doc_id": doc_id,
+            "doc": name,
+            "page": page,
+            "text": text_chunk,
+            "tokens": tokenize(text_chunk),
+        }
+        for page, text in pages
+        for text_chunk in split_text(text, chunk_size, overlap)
+    ]
+    return {
+        "doc_id": doc_id,
+        "name": name,
+        "ext": ext,
+        "pages": len(pages),
+        "chunks": passages,
+        "parse_sec": time.perf_counter() - t0,
+    }
+
+
+def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
+    """Parse files in parallel, then batch-embed all chunks concurrently."""
+    t_start = time.perf_counter()
+    existing_docs = st.session_state.docs
+    unique_items: list[tuple[str, bytes]] = []
+    seen_hashes: set[str] = set()
+    skipped: list[str] = []
+
+    for name, data in items:
+        doc_id = hashlib.sha1(data).hexdigest()[:12]
+        if doc_id in existing_docs or doc_id in seen_hashes:
+            skipped.append(name)
+            continue
+        seen_hashes.add(doc_id)
+        unique_items.append((name, data))
+
+    if not unique_items:
+        st.info(f"Already in library: {', '.join(skipped)}")
+        return False
+
+    progress = st.progress(0.0, text="Parsing documents in parallel...")
+    parsed_docs: list[dict] = []
+    errors: list[str] = []
+
+    # Step 1: Multi-threaded parsing & chunking
+    workers = min(cfg["workers"], len(unique_items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(_parse_and_chunk_file, name, data, cfg["chunk"], cfg["overlap"]): name
+            for name, data in unique_items
+        }
+        done = 0
+        for fut in as_completed(future_map):
+            name = future_map[fut]
+            done += 1
+            try:
+                res = fut.result()
+                if not res["chunks"]:
+                    errors.append(f"{name}: no extractable text found (scanned PDFs need OCR).")
+                else:
+                    parsed_docs.append(res)
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+            progress.progress(0.35 * (done / len(unique_items)), text=f"Parsed {done}/{len(unique_items)} files...")
+
+    if not parsed_docs:
+        progress.empty()
+        for err in errors:
+            st.warning(err)
+        return False
+
+    # Step 2: Concurrent batch embedding across all new chunks
+    all_new_chunks = [c for d in parsed_docs for c in d["chunks"]]
+    all_texts = [c["text"] for c in all_new_chunks]
+    total_batches = max(1, (len(all_texts) + 99) // 100)
+
+    def _on_batch(done_b: int, total_b: int) -> None:
+        frac = 0.35 + 0.60 * (done_b / max(1, total_b))
+        progress.progress(frac, text=f"Embedding {len(all_texts)} passages ({done_b}/{total_b} batches)...")
+
+    try:
+        vecs = embed_parallel(
+            client,
+            cfg["embed_model"],
+            all_texts,
+            "RETRIEVAL_DOCUMENT",
+            max_workers=cfg["workers"],
+            on_batch_done=_on_batch,
+        )
+    except Exception as e:
+        progress.empty()
+        st.error(explain(e))
+        return False
+
+    emb = st.session_state.emb
+    if emb is not None and emb.shape[1] != vecs.shape[1]:
+        progress.empty()
+        st.error("Embedding dimension changed. Remove existing documents before switching embedding models.")
+        return False
+
+    # Step 3: Commit atomically on main thread
+    st.session_state.emb = vecs if emb is None else np.vstack([emb, vecs])
+    st.session_state.chunks.extend(all_new_chunks)
+    total_sec = time.perf_counter() - t_start
+    for d in parsed_docs:
+        st.session_state.docs[d["doc_id"]] = {
+            "name": d["name"],
+            "ext": d["ext"],
+            "pages": d["pages"],
+            "passages": len(d["chunks"]),
+            "seconds": round(total_sec, 2),
+        }
+
+    progress.progress(1.0, text=f"Indexed {len(all_new_chunks)} passages in {total_sec:.2f}s")
+    time.sleep(0.15)
+    progress.empty()
+    for err in errors:
+        st.warning(err)
+    if skipped:
+        st.info(f"Skipped duplicates: {', '.join(skipped)}")
+    st.session_state.uploader_key += 1
+    return True
+
+
+def remove_doc(doc_id: str) -> None:
+    chunks = st.session_state.chunks
+    keep = [i for i, c in enumerate(chunks) if c["doc_id"] != doc_id]
+    st.session_state.chunks = [chunks[i] for i in keep]
+    emb = st.session_state.emb
+    st.session_state.emb = emb[keep] if (emb is not None and keep) else None
+    removed = st.session_state.docs.pop(doc_id, None)
+    if removed and st.session_state.scope_doc == removed["name"]:
+        st.session_state.scope_doc = "All documents"
+
+
+def clear_library() -> None:
+    st.session_state.docs = {}
+    st.session_state.chunks = []
+    st.session_state.emb = None
+    st.session_state.scope_doc = "All documents"
+
+
+# --------------------------------------------------------------------------
+# Fast Parallel Retrieval & Streaming Generation
+# --------------------------------------------------------------------------
+
+SYSTEM_PROMPT = (
+    "You answer questions accurately using only the numbered context passages provided. "
+    "Cite supporting passages inline using square brackets like [1] or [2][3]. "
+    "If the passages do not contain enough evidence, say so clearly and do not guess. "
+    "Structure answers cleanly using concise paragraphs, bold key terms, or bullet points."
+)
+
+
+def explain(e: Exception) -> str:
+    m = str(e)
+    if any(k in m for k in ("API key", "API_KEY_INVALID", "401", "403")):
+        return "The Gemini API key was rejected. Check or verify your key in the sidebar."
+    if "429" in m or "RESOURCE_EXHAUSTED" in m:
+        return "Rate or quota limit reached. Wait briefly and retry, or choose a Flash/Lite model."
+    if "404" in m or "NOT_FOUND" in m:
+        return f"The selected model was not found ({m[:180]}). Choose an available model under Settings."
+    if any(k in m for k in ("getaddrinfo", "gaierror", "11001", "ConnectError", "APIConnectionError")):
+        return "Cannot reach Gemini API servers (DNS/network error). Check your internet, proxy, or VPN and retry."
+    return f"Request failed: {m[:320]}"
+
+
+def _build_gen_config(model: str, temperature: float, speed_mode: str, system_instruction: str | None = None, max_tokens: int | None = None):
+    kwargs: dict = {"temperature": temperature}
+    if system_instruction:
+        kwargs["system_instruction"] = system_instruction
+    if max_tokens:
+        kwargs["max_output_tokens"] = max_tokens
+
+    # Tune thinking budget for ultra-fast TTFB when Fast mode is active on Flash models
+    m_low = model.lower()
+    if speed_mode == "Instant" and "flash" in m_low:
+        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    elif speed_mode == "Deep" and "2.5" in m_low:
+        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=2048)
+
+    return types.GenerateContentConfig(**kwargs)
+
+
+def _condense_query(client, model: str, history: list[dict], question: str, fallback_models: list[str] | None = None) -> str:
+    convo = "\n".join(f"{m['role']}: {m['content'][:450]}" for m in history[-4:])
+    prompt = (
+        "Rewrite the final question into a concise standalone search query using the conversation context. "
+        "Return ONLY the search query.\n\n"
+        f"Conversation:\n{convo}\n\nQuestion: {question}\n\nStandalone query:"
+    )
+    candidates = [model] + [m for m in (fallback_models or []) if m != model]
+    for cand in candidates[:3]:
+        try:
+            cfg = _build_gen_config(cand, 0.0, "Instant", max_tokens=64)
+            res = with_retry(lambda m=cand, c=cfg: client.models.generate_content(model=m, contents=prompt, config=c), tries=2)
+            rewritten = (res.text or "").strip().strip('"').strip("'")
+            if rewritten:
+                return rewritten
+        except Exception as e:
+            if "404" in str(e) or "NOT_FOUND" in str(e):
+                continue
+            return question
+    return question
+
+
+def _get_query_embedding(client, embed_model: str, query: str, cache: dict) -> np.ndarray:
+    key = (embed_model, query)
+    if key in cache:
+        return cache[key]
+    vec = embed_parallel(client, embed_model, [query], "RETRIEVAL_QUERY", max_workers=1)[0]
+    if len(cache) > 128:
+        cache.clear()
+    cache[key] = vec
+    return vec
+
+
+def retrieve_parallel(client, cfg: dict, history: list[dict], prompt: str) -> tuple[list[tuple[int, float]], str, float]:
+    """Run query rewrite + embedding concurrently, then hybrid semantic + lexical search."""
+    t0 = time.perf_counter()
+    cache = st.session_state.query_emb_cache
+    use_condense = bool(cfg["followups"] and history)
+
+    if use_condense:
+        # Execute raw-query embedding and follow-up condensation simultaneously
+        avail_gen = cfg.get("avail_models") or []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_raw = pool.submit(_get_query_embedding, client, cfg["embed_model"], prompt, cache)
+            fut_cond = pool.submit(_condense_query, client, cfg["model"], history, prompt, avail_gen)
+            raw_vec = fut_raw.result()
+            search_query = fut_cond.result()
+
+        if search_query.lower() != prompt.lower():
+            q_vec = _get_query_embedding(client, cfg["embed_model"], search_query, cache)
+        else:
+            q_vec = raw_vec
+    else:
+        search_query = prompt
+        q_vec = _get_query_embedding(client, cfg["embed_model"], prompt, cache)
+
+    emb = st.session_state.emb
+    chunks = st.session_state.chunks
+    if emb is None or not chunks:
+        return [], search_query, time.perf_counter() - t0
+
+    # Pure semantic cosine similarity (vectorized C/BLAS speed)
+    cos_sims = emb @ q_vec
+
+    # Optional document scope mask
+    scope = cfg.get("scope_doc", "All documents")
+    if scope != "All documents":
+        mask = np.array([c["doc"] == scope for c in chunks], dtype=bool)
+        if not np.any(mask):
+            return [], search_query, time.perf_counter() - t0
+    else:
+        mask = None
+
+    # Hybrid lexical boost for exact acronyms, names, or IDs
+    q_tokens = tokenize(search_query)
+    if q_tokens:
+        # Score top candidates first for O(k) lexical rerank at huge scale, or all if <= 5000
+        q_len = len(q_tokens)
+        if len(chunks) <= 5000:
+            lex = np.array(
+                [len(q_tokens & c["tokens"]) / q_len if c["tokens"] else 0.0 for c in chunks],
+                dtype=np.float32,
+            )
+            scores = 0.86 * cos_sims + 0.14 * lex
+        else:
+            pre_top = np.argsort(-cos_sims)[: min(200, len(chunks))]
+            scores = cos_sims.copy()
+            for idx in pre_top:
+                toks = chunks[idx]["tokens"]
+                if toks:
+                    scores[idx] = 0.86 * cos_sims[idx] + 0.14 * (len(q_tokens & toks) / q_len)
+    else:
+        scores = cos_sims
+
+    if mask is not None:
+        scores = np.where(mask, scores, -1.0)
+
+    order = np.argsort(-scores)[: cfg["top_k"]]
+    hits = [(int(i), float(scores[i])) for i in order if scores[i] >= cfg["min_score"]]
+    return hits, search_query, time.perf_counter() - t0
+
+
+def _open_stream(client, model: str, contents: str, cfg: dict):
+    gen_cfg = _build_gen_config(
+        model,
+        cfg["temperature"],
+        cfg["speed_mode"],
+        system_instruction=SYSTEM_PROMPT,
+    )
+    try:
+        it = iter(client.models.generate_content_stream(model=model, contents=contents, config=gen_cfg))
+        first = next(it, None)
+        return first, it
+    except Exception as e:
+        msg = str(e)
+        if "404" in msg or "NOT_FOUND" in msg:
+            raise
+        # Retry without thinking_config if model rejects it
+        fallback_cfg = types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=cfg["temperature"],
+        )
+        it = iter(client.models.generate_content_stream(model=model, contents=contents, config=fallback_cfg))
+        first = next(it, None)
+        return first, it
+
+
+def stream_answer(client, cfg: dict, question: str, passages: list[dict], history: list[dict]):
+    ctx = "\n\n".join(
+        f"[{n}] ({c['doc']}{', page ' + str(c['page']) if c['page'] else ''})\n{c['text']}"
+        for n, c in enumerate(passages, 1)
+    )
+    convo = "\n".join(f"{m['role']}: {m['content'][:700]}" for m in history[-6:]) or "(none)"
+    contents = f"Context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
+
+    avail = cfg.get("avail_models") or ANSWER_MODELS
+    candidates = [cfg["model"]] + [m for m in avail if m != cfg["model"]]
+    last_err = None
+    first_part, stream_iter, used_model = None, None, cfg["model"]
+
+    for cand in candidates[:5]:
+        try:
+            first_part, stream_iter = _open_stream(client, cand, contents, cfg)
+            used_model = cand
+            break
+        except Exception as e:
+            last_err = e
+            msg = str(e)
+            if "404" in msg or "NOT_FOUND" in msg:
+                continue
+            raise
+
+    if stream_iter is None:
+        raise last_err or RuntimeError("No available Gemini generation model responded.")
+
+    cfg["_used_model"] = used_model
+    yielded = False
+    if used_model != cfg["model"]:
+        yield f"*Using `{used_model}` (`{cfg['model']}` was unavailable)*\n\n"
+    if first_part is not None:
+        txt = getattr(first_part, "text", None)
+        if txt:
+            yielded = True
+            yield txt
+    for part in stream_iter:
+        txt = getattr(part, "text", None)
+        if txt:
+            yielded = True
+            yield txt
+    if not yielded:
+        yield "No response text was returned by the model. Please try rephrasing or switching models."
+
+
+# --------------------------------------------------------------------------
+# UI Components
+# --------------------------------------------------------------------------
+
+def render_sources(sources: list[dict]) -> None:
+    if not sources:
+        return
+    with st.expander(f"Retrieved Sources ({len(sources)})", expanded=False):
+        for s in sources:
+            pct = int(round(max(0.0, min(1.0, s["score"])) * 100))
+            loc = html.escape(s["doc"]) + (f" · Page {s['page']}" if s["page"] else "")
+            body = html.escape(s["text"][:850].replace("\n", " "))
+            more = "..." if len(s["text"]) > 850 else ""
+            st.markdown(
+                f'<div class="src-card">'
+                f'<div class="src-top"><span class="src-id">{s["n"]}</span>'
+                f'<span class="src-name">{loc}</span>'
+                f'<span class="src-score">{pct}% match</span></div>'
+                f'<div class="src-bar"><div style="width:{pct}%"></div></div>'
+                f'<div class="src-text">{body}{more}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+
+def transcript_markdown() -> str:
+    lines = ["# Folio Conversation", ""]
+    for m in st.session_state.messages:
+        who = "You" if m["role"] == "user" else "Folio"
+        lines += [f"### {who}", "", m["content"], ""]
+        if m.get("sources"):
+            lines.append("**Sources:**")
+            for s in m["sources"]:
+                loc = s["doc"] + (f", page {s['page']}" if s["page"] else "")
+                lines.append(f"- [{s['n']}] {loc} ({int(round(s['score'] * 100))}%)")
+            lines.append("")
+    return "\n".join(lines)
+
+
+def sidebar() -> dict:
+    with st.sidebar:
+        st.markdown(
+            '<div class="fo-brand-wrap">'
+            '<div class="fo-logo">F</div>'
+            '<div><div class="fo-brand">Folio</div></div>'
+            '</div>'
+            '<div class="fo-brand-sub">Multi-threaded RAG Workspace</div>',
+            unsafe_allow_html=True,
+        )
+
+        # Connection
+        st.markdown('<div class="fo-side-title">API Connection</div>', unsafe_allow_html=True)
+        env_key = get_env_api_key()
+        if env_key and not st.session_state.use_custom_key:
+            key = env_key
+            st.markdown(
+                '<div class="fo-pill fo-pill-ok"><span class="fo-dot"></span>Environment key active</div>',
+                unsafe_allow_html=True,
+            )
+            if st.button("Use custom key instead", key="btn_use_custom"):
+                st.session_state.use_custom_key = True
+                st.session_state.key_status = None
+                st.rerun()
+        else:
+            typed_key = st.text_input(
+                "Gemini API key",
+                value=st.session_state.custom_api_key,
+                type="password",
+                placeholder="Paste AIza... key",
+                help="Stored only in this browser session.",
+            )
+            cleaned_key = typed_key.strip().strip('"').strip("'")
+            if cleaned_key != st.session_state.custom_api_key:
+                st.session_state.key_status = None
+            st.session_state.custom_api_key = cleaned_key
+            key = st.session_state.custom_api_key
+            if key:
+                st.markdown(
+                    '<div class="fo-pill fo-pill-ok"><span class="fo-dot"></span>Session key ready</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="fo-pill fo-pill-warn"><span class="fo-dot"></span>API key required</div>',
+                    unsafe_allow_html=True,
+                )
+            if env_key:
+                if st.button("Revert to environment key", key="btn_use_env"):
+                    st.session_state.use_custom_key = False
+                    st.session_state.key_status = None
+                    st.rerun()
+
+        if key:
+            if st.button("Verify API key", icon=":material/verified:", key="btn_verify_key"):
+                with st.spinner("Checking Gemini API..."):
+                    ok, msg = test_api_connection(key)
+                st.session_state.key_status = ("ok" if ok else "err", msg)
+            if st.session_state.key_status:
+                kind, msg = st.session_state.key_status
+                if kind == "ok":
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+        avail_gen, avail_emb = get_discovered_models(key)
+
+        # Performance & Model Settings
+        with st.expander("Engine & Model Settings", expanded=False):
+            gen_options = avail_gen + ["Custom"]
+            model_choice = st.selectbox("Answer model", gen_options, index=0, key="sel_answer_model")
+            model = (
+                st.text_input("Custom answer model", value=avail_gen[0], key="txt_custom_model")
+                if model_choice == "Custom"
+                else model_choice
+            )
+
+            emb_options = avail_emb + ["Custom"]
+            embed_choice = st.selectbox("Embedding model", emb_options, index=0, key="sel_embed_model")
+            embed_model = (
+                st.text_input("Custom embedding model", value=avail_emb[0], key="txt_custom_embed")
+                if embed_choice == "Custom"
+                else embed_choice
+            )
+
+            if key:
+                if st.button("Refresh available models", icon=":material/sync:", key="btn_refresh_models"):
+                    get_discovered_models(key, force_refresh=True)
+                    st.rerun()
+
+            speed_mode = st.select_slider(
+                "Response speed",
+                options=["Instant", "Balanced", "Deep"],
+                value="Instant",
+                help="Instant minimizes thinking latency on Flash models for sub-second streaming.",
+            )
+            workers = st.slider("Parallel worker threads", 2, 12, 6, 1)
+            top_k = st.slider("Passages per answer", 1, 12, 5)
+            min_score = st.slider("Minimum match threshold", 0.0, 0.8, 0.25, 0.05)
+            temperature = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05)
+            chunk = st.slider("Passage length (chars)", 400, 2000, 1000, 100)
+            overlap = st.slider("Passage overlap (chars)", 0, 400, 150, 25)
+            followups = st.toggle("Parallel follow-up rewrite", value=True)
+            show_sources = st.toggle("Show retrieved source cards", value=True)
+
+        # Document Library
+        st.markdown('<div class="fo-side-title">Document Library</div>', unsafe_allow_html=True)
+        files = st.file_uploader(
+            "Upload PDF, DOCX, TXT, or MD",
+            type=["pdf", "docx", "txt", "md"],
+            accept_multiple_files=True,
+            key=f"uploader_{st.session_state.uploader_key}",
+            label_visibility="collapsed",
+        )
+
+        cfg = {
+            "key": key,
+            "model": model.strip(),
+            "embed_model": embed_model.strip(),
+            "avail_models": avail_gen,
+            "avail_embed_models": avail_emb,
+            "speed_mode": speed_mode,
+            "workers": workers,
+            "top_k": top_k,
+            "min_score": min_score,
+            "temperature": temperature,
+            "chunk": chunk,
+            "overlap": min(overlap, chunk // 2),
+            "followups": followups,
+            "show_sources": show_sources,
+            "scope_doc": st.session_state.scope_doc,
+        }
+
+        if st.button(
+            f"Index {len(files)} file(s)" if files else "Index selected files",
+            type="primary",
+            icon=":material/bolt:",
+            disabled=not files or not key,
+            key="btn_index_sidebar",
+        ):
+            items = [(f.name, f.getvalue()) for f in files]
+            if ingest_items(get_client(key), items, cfg):
+                st.rerun()
+
+        if files and not key:
+            st.caption("Add your Gemini API key above to index these files.")
+
+        if len(st.session_state.docs) > 1:
+            doc_names = ["All documents"] + [d["name"] for d in st.session_state.docs.values()]
+            if st.session_state.scope_doc not in doc_names:
+                st.session_state.scope_doc = "All documents"
+            cfg["scope_doc"] = st.selectbox(
+                "Search scope",
+                doc_names,
+                index=doc_names.index(st.session_state.scope_doc),
+                key="scope_select",
+            )
+            st.session_state.scope_doc = cfg["scope_doc"]
+
+        for doc_id, d in list(st.session_state.docs.items()):
+            pages = f"{d['pages']}p · " if d["pages"] > 1 else ""
+            col_info, col_rm = st.columns([5, 1.3], gap="small")
+            with col_info:
+                st.markdown(
+                    f'<div class="fo-doc">'
+                    f'<div class="fo-doc-row"><span class="fo-ext">{html.escape(d["ext"])}</span>'
+                    f'<b>{html.escape(d["name"])}</b></div>'
+                    f'<div class="fo-doc-meta">{pages}{d["passages"]} passages · {d["seconds"]}s</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            with col_rm:
+                st.button(
+                    "",
+                    key=f"rm_{doc_id}",
+                    on_click=remove_doc,
+                    args=(doc_id,),
+                    icon=":material/delete:",
+                    help=f"Remove {d['name']}",
+                )
+
+        if len(st.session_state.docs) > 1:
+            if st.button("Clear all documents", icon=":material/delete_sweep:", key="btn_clear_docs"):
+                clear_library()
+                st.rerun()
+
+        # Conversation Controls
+        st.markdown('<div class="fo-side-title">Conversation</div>', unsafe_allow_html=True)
+        if st.session_state.messages:
+            st.download_button(
+                "Export Markdown",
+                transcript_markdown(),
+                file_name="folio-conversation.md",
+                mime="text/markdown",
+                icon=":material/download:",
+            )
+            st.download_button(
+                "Export JSON",
+                json.dumps(st.session_state.messages, indent=2),
+                file_name="folio-conversation.json",
+                mime="application/json",
+                icon=":material/code:",
+            )
+            if st.button("Clear conversation", icon=":material/restart_alt:", key="btn_clear_chat"):
+                st.session_state.messages = []
+                st.rerun()
+        else:
+            st.caption("Ask a question to start a conversation.")
+
+        # Theme Switcher
+        st.markdown('<div class="fo-side-title">Appearance</div>', unsafe_allow_html=True)
+        st.radio(
+            "Theme",
+            list(THEMES),
+            key="theme",
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+    return cfg
+
+
+def header(cfg: dict) -> None:
+    docs = len(st.session_state.docs)
+    passages = len(st.session_state.chunks)
+    scope_label = "All docs" if cfg["scope_doc"] == "All documents" else cfg["scope_doc"]
+    st.markdown(
+        '<div class="fo-hero">'
+        '<div class="fo-hero-top">'
+        '<div>'
+        '<h1 class="fo-title">Folio</h1>'
+        '<p class="fo-sub">Multi-threaded document intelligence with hybrid retrieval, '
+        'live streaming, and verifiable passage citations.</p>'
+        '</div>'
+        f'<div class="fo-badge-live"><span class="fo-dot"></span>{html.escape(cfg["speed_mode"])} · {cfg["workers"]} Threads</div>'
+        '</div>'
+        '<div class="fo-stats">'
+        f'<div class="fo-stat"><b>{docs}</b><span>Documents</span></div>'
+        f'<div class="fo-stat"><b>{passages}</b><span>Indexed passages</span></div>'
+        f'<div class="fo-stat"><b>{html.escape(cfg["model"] or "unset")}</b><span>Answer model</span></div>'
+        f'<div class="fo-stat"><b>{html.escape(scope_label)}</b><span>Search scope</span></div>'
+        '</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def empty_state(cfg: dict) -> None:
+    st.markdown(
+        '<div class="fo-empty">'
+        '<h3>Add documents to start querying</h3>'
+        '<p>Drop PDF, DOCX, TXT, or Markdown files below or in the sidebar. Folio extracts and embeds '
+        'your passages concurrently across worker threads for instant search.</p>'
+        '<div class="fo-feature-grid">'
+        '<div class="fo-feature"><b>Parallel Indexing</b><span>Multi-threaded parsing &amp; batch embeddings with smart retries.</span></div>'
+        '<div class="fo-feature"><b>Hybrid Search</b><span>Blends semantic cosine similarity with exact term matching.</span></div>'
+        '<div class="fo-feature"><b>Grounded Citations</b><span>Every answer links directly to scored source passages.</span></div>'
+        '</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    col_up, col_demo = st.columns([2.2, 1], gap="medium")
+    with col_up:
+        main_files = st.file_uploader(
+            "Quick upload",
+            type=["pdf", "docx", "txt", "md"],
+            accept_multiple_files=True,
+            key=f"main_uploader_{st.session_state.uploader_key}",
+            label_visibility="collapsed",
+        )
+        if main_files:
+            if st.button(
+                f"Index {len(main_files)} uploaded file(s)",
+                type="primary",
+                icon=":material/bolt:",
+                disabled=not cfg["key"],
+                use_container_width=True,
+                key="btn_index_main",
+            ):
+                items = [(f.name, f.getvalue()) for f in main_files]
+                if ingest_items(get_client(cfg["key"]), items, cfg):
+                    st.rerun()
+            if not cfg["key"]:
+                st.caption("Enter your Gemini API key in the sidebar to index.")
+    with col_demo:
+        st.markdown("<div style='height: 0.35rem'></div>", unsafe_allow_html=True)
+        if st.button(
+            "Load sample guide",
+            icon=":material/auto_stories:",
+            disabled=not cfg["key"],
+            use_container_width=True,
+            key="btn_load_sample",
+            help="Loads a built-in architecture guide so you can test Q&A immediately.",
+        ):
+            items = [(SAMPLE_DOC_NAME, SAMPLE_DOC_CONTENT.encode("utf-8"))]
+            if ingest_items(get_client(cfg["key"]), items, cfg):
+                st.rerun()
+        if not cfg["key"]:
+            st.caption("Requires API key")
+
+
+SUGGESTIONS = [
+    "Summarize the main points with citations",
+    "List key terms, concepts, and definitions",
+    "What conclusions or recommendations are given?",
+]
+
+
+def _queue_prompt(text: str) -> None:
+    st.session_state.pending_prompt = text
+
+
+# --------------------------------------------------------------------------
+# Main Application Loop
+# --------------------------------------------------------------------------
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Folio · Fast Document RAG",
+        page_icon=":material/menu_book:",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    init_state()
+    inject_css(st.session_state.theme)
+
+    if genai is None:
+        st.error("Missing dependency: `google-genai`. Run `pip install google-genai`.")
+        st.stop()
+
+    cfg = sidebar()
+    header(cfg)
+
+    ready = bool(st.session_state.docs) and bool(cfg["key"])
+    if not st.session_state.docs:
+        empty_state(cfg)
+    elif not cfg["key"]:
+        st.warning("Enter your Gemini API key in the sidebar to query your indexed documents.")
+
+    # Render conversation history
+    for idx, m in enumerate(st.session_state.messages):
+        avatar = ":material/person:" if m["role"] == "user" else ":material/auto_awesome:"
+        with st.chat_message(m["role"], avatar=avatar):
+            st.markdown(m["content"])
+            if m.get("meta"):
+                st.markdown(f'<div class="fo-msg-meta">{html.escape(m["meta"])}</div>', unsafe_allow_html=True)
+            if m["role"] == "assistant" and cfg["show_sources"]:
+                render_sources(m.get("sources") or [])
+
+    # Regenerate last response button
+    if (
+        ready
+        and st.session_state.messages
+        and st.session_state.messages[-1]["role"] == "assistant"
+        and len(st.session_state.messages) >= 2
+    ):
+        if st.button("Regenerate last answer", icon=":material/refresh:", key="btn_regen"):
+            last_user = st.session_state.messages[-2]["content"]
+            st.session_state.messages = st.session_state.messages[:-2]
+            st.session_state.pending_prompt = last_user
+            st.rerun()
+
+    # Suggestion chips before first message
+    if ready and not st.session_state.messages and not st.session_state.pending_prompt:
+        st.caption("Quick prompts")
+        cols = st.columns(len(SUGGESTIONS))
+        for col, text in zip(cols, SUGGESTIONS):
+            col.button(
+                text,
+                key=f"sg_{text}",
+                on_click=_queue_prompt,
+                args=(text,),
+                use_container_width=True,
+            )
+
+    typed = st.chat_input("Ask anything about your documents...", disabled=not ready)
+    if typed:
+        st.session_state.pending_prompt = typed
+        st.rerun()
+
+    prompt = st.session_state.pending_prompt
+    if not prompt:
+        return
+    st.session_state.pending_prompt = None
+
+    client = get_client(cfg["key"])
+    history = list(st.session_state.messages)
+
+    with st.chat_message("user", avatar=":material/person:"):
+        st.markdown(prompt)
+
+    sources, answer, meta_text = [], "", ""
+    t_total = time.perf_counter()
+
+    with st.chat_message("assistant", avatar=":material/auto_awesome:"):
+        try:
+            with st.status("Searching documents...", expanded=False) as status:
+                hits, search_query, search_sec = retrieve_parallel(client, cfg, history, prompt)
+                if hits:
+                    status.update(
+                        label=f"Matched {len(hits)} passages in {int(search_sec * 1000)}ms",
+                        state="complete",
+                    )
+                else:
+                    status.update(label="No matching passages above threshold", state="complete")
+
+            if not hits:
+                answer = (
+                    "No passages in your documents matched closely enough. "
+                    "Try rephrasing your question, lowering **Minimum match threshold** in Engine & Model Settings, "
+                    "or adding more documents."
+                )
+                st.markdown(answer)
+                meta_text = f"0 matches · {int(search_sec * 1000)}ms search"
+            else:
+                passages = [st.session_state.chunks[i] for i, _ in hits]
+                sources = [
+                    {"n": n, "doc": c["doc"], "page": c["page"], "score": s, "text": c["text"]}
+                    for n, (c, (_, s)) in enumerate(zip(passages, hits), 1)
+                ]
+                answer = str(st.write_stream(stream_answer(client, cfg, prompt, passages, history)) or "")
+                total_sec = time.perf_counter() - t_total
+                used = cfg.get("_used_model") or cfg["model"]
+                meta_text = f"{used} · {len(sources)} sources · search {int(search_sec * 1000)}ms · total {total_sec:.2f}s"
+                st.markdown(f'<div class="fo-msg-meta">{html.escape(meta_text)}</div>', unsafe_allow_html=True)
+                if cfg["show_sources"]:
+                    render_sources(sources)
+        except Exception as e:
+            answer = explain(e)
+            st.error(answer)
+            sources = []
+
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    st.session_state.messages.append(
+        {"role": "assistant", "content": answer, "sources": sources, "meta": meta_text}
+    )
+    st.rerun()
+
+
+if __name__ == "__main__":
+    main()
