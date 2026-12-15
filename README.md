@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Folio - Document Q&A (RAG)
 
 Folio is a Streamlit application that answers questions from uploaded PDF, DOCX, TXT, and Markdown files using Gemini embeddings and retrieval. Each generated response streams with numbered inline citations and an expandable sources panel displaying the supporting passages.
@@ -49,3 +50,6 @@ streamlit run app.py
 - `requirements.txt` — Python package dependencies.
 - `.gitignore` — Excludes environment files, secrets, Python cache, and virtual environments from Git.
 - `README.md` — Project documentation and setup instructions.
+=======
+# RAG-in-GenAI
+>>>>>>> 37596ddf5064a00e1cf43edbb3a7cfacdbbf8f83
